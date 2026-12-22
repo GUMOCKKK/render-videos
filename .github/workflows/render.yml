@@ -44,8 +44,13 @@ jobs:
       - name: Check the token
         env:
           T: ${{ secrets.RENDER_TOKEN }}
+          V: ${{ vars.RENDER_TOKEN }}
+          ALLSEC: ${{ join(secrets.*, '') }}
         run: |
-          if [ -z "$T" ]; then echo "::error::Missing secret RENDER_TOKEN (Settings > Secrets and variables > Actions)"; exit 1; fi
+          echo "repository secret RENDER_TOKEN set: $([ -n "$T" ] && echo yes || echo no)"
+          echo "repository VARIABLE RENDER_TOKEN set: $([ -n "$V" ] && echo yes || echo no)"
+          echo "number of chars across all repository secrets: ${#ALLSEC}"
+          if [ -z "$T" ]; then echo "::error::Missing secret RENDER_TOKEN (Settings > Secrets and variables > Actions > Secrets > Repository secrets). Variable found: $([ -n "$V" ] && echo yes || echo no)"; exit 1; fi
       - id: mk
         run: |
           n=${{ inputs.slices }}
