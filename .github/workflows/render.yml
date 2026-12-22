@@ -1,0 +1,141 @@
+# Public render farm for GUMOCKKK/corrida-monstros (private).
+# The episode code is NEVER stored here: each run fetches only the chosen episode folder from the private repo
+# with the RENDER_TOKEN secret (fine-grained token, Contents: read-only on corrida-monstros), renders it in N parallel
+# slices on GitHub's machines (unlimited minutes for public repos), joins them, adds the sound effects and uploads the MP4.
+# Actions tab -> "Render video" -> Run workflow.
+name: Render video
+on:
+  workflow_dispatch:
+    inputs:
+      episode:
+        description: "Episode folder inside corrida-monstros, e.g. canal_encolhido/ep02_dino"
+        required: true
+        default: canal_encolhido/ep02_dino
+      fps:
+        description: "Frames per second"
+        required: true
+        default: "30"
+      slices:
+        description: "How many machines render in parallel (1-20)"
+        required: true
+        default: "10"
+      page:
+        description: "Page to render (inside the folder)"
+        required: false
+        default: index.html
+      name:
+        description: "Output file name (without .mp4); empty = folder name"
+        required: false
+        default: ""
+      ref:
+        description: "Branch of corrida-monstros"
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.mk.outputs.list }}
+    steps:
+      - name: Check the token
+        env:
+          T: ${{ secrets.RENDER_TOKEN }}
+        run: |
+          if [ -z "$T" ]; then echo "::error::Missing secret RENDER_TOKEN (Settings > Secrets and variables > Actions)"; exit 1; fi
+      - id: mk
+        run: |
+          n=${{ inputs.slices }}
+          echo "list=$(python3 -c "import json;print(json.dumps(list(range(max(1,min(20,int('$n')))))))")" >> "$GITHUB_OUTPUT"
+
+  slice:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: true
+      matrix:
+        i: ${{ fromJSON(needs.plan.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the episode (private repo, this folder only)
+        uses: actions/checkout@v4
+        with:
+          repository: GUMOCKKK/corrida-monstros
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.RENDER_TOKEN }}
+          path: src
+          sparse-checkout: ${{ inputs.episode }}
+          sparse-checkout-cone-mode: true
+          lfs: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install ffmpeg + Chromium
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          npm i --no-save --no-audit --no-fund playwright@1.47.2 > /dev/null
+          npx playwright install --with-deps chromium > /dev/null
+      - name: Render slice ${{ matrix.i }}
+        run: node tools/render_seg.js "src/${{ inputs.episode }}" "${{ inputs.fps }}" "${{ matrix.i }}" "${{ strategy.job-total }}" "seg_$(printf %03d ${{ matrix.i }}).mp4" "${{ inputs.page }}"
+      - name: Remove the episode code from the machine
+        if: always()
+        run: rm -rf src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seg-${{ matrix.i }}
+          path: seg_*.mp4
+          retention-days: 1
+
+  merge:
+    needs: slice
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch the episode (private repo, this folder only)
+        uses: actions/checkout@v4
+        with:
+          repository: GUMOCKKK/corrida-monstros
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.RENDER_TOKEN }}
+          path: src
+          sparse-checkout: ${{ inputs.episode }}
+          sparse-checkout-cone-mode: true
+          lfs: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install ffmpeg + numpy
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          pip install -q numpy
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: seg-*
+          merge-multiple: true
+          path: segs
+      - name: Sound effects
+        run: |
+          EP="src/${{ inputs.episode }}"
+          if [ -f "$EP/sfx/make_sfx.py" ]; then python3 "$EP/sfx/make_sfx.py" > /dev/null; fi
+      - name: Join + mux
+        run: |
+          EP="src/${{ inputs.episode }}"; NAME="${{ inputs.name }}"; [ -z "$NAME" ] && NAME="$(basename "${{ inputs.episode }}")"
+          ls segs/seg_*.mp4 | sort | sed "s#^#file '$PWD/#; s#\$#'#" > list.txt
+          ffmpeg -v error -y -f concat -safe 0 -i list.txt -c copy video.mp4
+          WAV="$(ls "$EP"/sfx/*.wav 2>/dev/null | head -1)"
+          if [ -n "$WAV" ]; then
+            ffmpeg -v error -y -i video.mp4 -i "$WAV" -map 0:v -map 1:a -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p -c:a aac -b:a 192k -shortest "$NAME.mp4"
+          else
+            ffmpeg -v error -y -i video.mp4 -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p "$NAME.mp4"
+          fi
+          ffprobe -v error -show_entries format=duration -of csv=p=0 "$NAME.mp4"
+          echo "OUT=$NAME.mp4" >> "$GITHUB_ENV"
+          rm -rf src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-${{ inputs.name || github.run_number }}
+          path: ${{ env.OUT }}
+          retention-days: 1
